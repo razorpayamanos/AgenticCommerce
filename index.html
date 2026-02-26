@@ -155,6 +155,22 @@
                 rotationIntensity: 0.04,
                 smoothness: 0.06,
             },
+            // Camera tracker (keeps levitating objects centered)
+            tracker: {
+                enabled: true,
+                // If you know the exact object/group name, put it here
+                targetName: '',
+                // Auto-detect group by name hints if targetName is empty
+                nameHints: ['levitate', 'levitating', 'float', 'floating', 'hover', 'orbit'],
+                // Optional: nudge the tracker in world-space (meters)
+                manualOffset: {
+                    x: 0, y: -0.05, z: 0
+                },
+                // Optional: set absolute world-space position for tracker (disables auto-centering)
+                manualPosition: null,
+                // Freeze tracker after click starts animation
+                freezeOnStart: true,
+            },
             // Mobile specific settings
             mobile: {
                 breakpoint: 768,
@@ -252,6 +268,96 @@
         let animationDuration = 0;
         let glbCamera = null;
         let actions = [];
+        let glbRoot = null;
+
+        // Camera tracker state
+        let tracker = null;
+        let trackerTargets = [];
+        const trackerBox = new THREE.Box3();
+        const tempBox = new THREE.Box3();
+        const trackerCenter = new THREE.Vector3();
+        const trackerWorld = new THREE.Vector3();
+
+        function findObjectByNameHints(root, hints) {
+            let found = null;
+            const lowerHints = hints.map(h => h.toLowerCase());
+            root.traverse((child) => {
+                if (found) return;
+                const name = (child.name || '').toLowerCase();
+                if (!name) return;
+                for (const hint of lowerHints) {
+                    if (name.includes(hint)) {
+                        found = child;
+                        break;
+                    }
+                }
+            });
+            return found;
+        }
+
+        function resolveTrackerTargets(root, animations) {
+            if (!CONFIG.tracker.enabled) return [];
+
+            if (CONFIG.tracker.targetName) {
+                const explicit = root.getObjectByName(CONFIG.tracker.targetName, true);
+                if (explicit) return [explicit];
+                console.warn('Tracker target not found:', CONFIG.tracker.targetName);
+            }
+
+            const hinted = findObjectByNameHints(root, CONFIG.tracker.nameHints);
+            if (hinted) return [hinted];
+
+            const animatedNames = new Set();
+            animations.forEach((clip) => {
+                clip.tracks.forEach((track) => {
+                    const targetName = track.name.split('.')[0];
+                    if (targetName) animatedNames.add(targetName);
+                });
+            });
+
+            const targets = [];
+            animatedNames.forEach((name) => {
+                const obj = root.getObjectByName(name, true);
+                if (!obj) return;
+                if (obj.isCamera || obj.isLight || obj.isBone) return;
+                targets.push(obj);
+            });
+
+            if (targets.length > 0) return targets;
+
+            return [root];
+        }
+
+        function updateTracker() {
+            if (!tracker || trackerTargets.length === 0) return;
+            if (glbRoot) glbRoot.updateMatrixWorld(true);
+
+            if (CONFIG.tracker.manualPosition) {
+                trackerCenter.set(
+                    CONFIG.tracker.manualPosition.x || 0,
+                    CONFIG.tracker.manualPosition.y || 0,
+                    CONFIG.tracker.manualPosition.z || 0,
+                );
+                if (glbRoot) glbRoot.worldToLocal(trackerCenter);
+                tracker.position.copy(trackerCenter);
+                return;
+            }
+
+            trackerBox.makeEmpty();
+            for (const target of trackerTargets) {
+                tempBox.setFromObject(target);
+                trackerBox.union(tempBox);
+            }
+
+            if (!trackerBox.isEmpty()) {
+                trackerBox.getCenter(trackerCenter);
+                trackerCenter.x += CONFIG.tracker.manualOffset.x || 0;
+                trackerCenter.y += CONFIG.tracker.manualOffset.y || 0;
+                trackerCenter.z += CONFIG.tracker.manualOffset.z || 0;
+                if (glbRoot) glbRoot.worldToLocal(trackerCenter);
+                tracker.position.copy(trackerCenter);
+            }
+        }
 
         const dracoLoader = new DRACOLoader();
         dracoLoader.setDecoderPath('https://www.gstatic.com/draco/versioned/decoders/1.5.6/');
@@ -276,6 +382,7 @@
                 console.log('GLB cameras array:', gltf.cameras.map(c => c.name));
 
                 scene.add(gltf.scene);
+                glbRoot = gltf.scene;
 
                 // ------- Find camera -------
                 gltf.scene.traverse((child) => {
@@ -324,6 +431,16 @@
                         'pos:', camera.position.toArray().map(v => v.toFixed(2)));
                 } else {
                     console.warn('No camera in GLB – using fallback camera at (0, 1, 5)');
+                }
+
+                // ------- Setup camera tracker -------
+                if (CONFIG.tracker.enabled) {
+                    tracker = new THREE.Object3D();
+                    tracker.name = 'CameraTracker';
+                    gltf.scene.add(tracker);
+                    trackerTargets = resolveTrackerTargets(gltf.scene, gltf.animations);
+                    updateTracker();
+                    console.log('Tracker targets:', trackerTargets.map(t => t.name || t.type));
                 }
 
                 // ------- Setup animations (PAUSED) -------
@@ -380,6 +497,9 @@
             actions.forEach((action) => {
                 action.paused = false;
             });
+            if (tracker && CONFIG.tracker.freezeOnStart) {
+                updateTracker();
+            }
             animationStarted = true;
         }
 
@@ -423,11 +543,15 @@
                 }
             }
 
+            if (tracker && (!CONFIG.tracker.freezeOnStart || !animationStarted)) {
+                updateTracker();
+            }
+
             // ============================================
             // PARALLAX – cursor-based camera offset
             // ============================================
             const basePosition = camera.position.clone();
-            const baseRotation = camera.rotation.clone();
+            const baseQuaternion = camera.quaternion.clone();
 
             const shouldDisableParallax =
                 CONFIG.mobile.disableParallax &&
@@ -442,12 +566,16 @@
                 camera.position.x += mouse.x * CONFIG.parallax.horizontalIntensity;
                 camera.position.y += mouse.y * CONFIG.parallax.verticalIntensity;
                 camera.position.y = Math.min(camera.position.y, 0.6);
-                camera.rotation.y -= mouse.x * CONFIG.parallax.rotationIntensity;
             }
 
             // Mobile offset
             if (window.innerWidth < CONFIG.mobile.breakpoint) {
                 camera.position.x += CONFIG.mobile.cameraOffsetX;
+            }
+
+            if (tracker) {
+                tracker.getWorldPosition(trackerWorld);
+                camera.lookAt(trackerWorld);
             }
 
             // Debug info
@@ -469,7 +597,7 @@
             renderer.render(scene, camera);
 
             camera.position.copy(basePosition);
-            camera.rotation.copy(baseRotation);
+            camera.quaternion.copy(baseQuaternion);
         }
 
         animate(0);
