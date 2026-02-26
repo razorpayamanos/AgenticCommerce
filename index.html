@@ -150,8 +150,8 @@
             // Parallax settings – identical feel to referenceCode.html
             parallax: {
                 enabled: true,
-                horizontalIntensity: 0.045,
-                verticalIntensity: 0.05,
+                horizontalIntensity: 0.2,
+                verticalIntensity: 0.1,
                 rotationIntensity: 0.04,
                 smoothness: 0.06,
             },
@@ -184,6 +184,9 @@
             reversePlayback: {
                 enabled: true,
                 delaySeconds: 5,
+                // Exclude specific objects from reverse playback
+                excludeNames: [],
+                excludeNameHints: ['tote'],
             },
         };
 
@@ -274,7 +277,9 @@
         let mixer = null;
         let animationDuration = 0;
         let glbCamera = null;
-        let actions = [];
+        let clipGroups = [];
+        let reverseExcludeNames = new Set();
+        let reverseActionCount = 0;
         let glbRoot = null;
 
         // Camera tracker state
@@ -366,6 +371,70 @@
             }
         }
 
+        function collectReverseExcludeNames(root) {
+            const names = new Set();
+            if (!CONFIG.reversePlayback.enabled) return names;
+
+            const addSubtreeNames = (obj) => {
+                if (!obj) return;
+                obj.traverse((child) => {
+                    if (child.name) names.add(child.name);
+                });
+            };
+
+            const explicitNames = CONFIG.reversePlayback.excludeNames || [];
+            explicitNames.forEach((name) => {
+                if (!name) return;
+                const obj = root.getObjectByName(name, true);
+                if (obj) addSubtreeNames(obj);
+                else console.warn('Reverse exclude not found:', name);
+            });
+
+            const hints = (CONFIG.reversePlayback.excludeNameHints || [])
+                .map((h) => h.toLowerCase())
+                .filter(Boolean);
+            if (hints.length > 0) {
+                root.traverse((child) => {
+                    const n = (child.name || '').toLowerCase();
+                    if (!n) return;
+                    for (const hint of hints) {
+                        if (n.includes(hint)) {
+                            addSubtreeNames(child);
+                            break;
+                        }
+                    }
+                });
+            }
+
+            return names;
+        }
+
+        function splitClipByExcluded(clip, excludedNames) {
+            if (!excludedNames || excludedNames.size === 0) {
+                return { included: clip, excluded: null, filtered: false };
+            }
+
+            const includedTracks = [];
+            const excludedTracks = [];
+            clip.tracks.forEach((track) => {
+                const targetName = track.name.split('.')[0];
+                if (excludedNames.has(targetName)) excludedTracks.push(track);
+                else includedTracks.push(track);
+            });
+
+            const includedClip = includedTracks.length > 0
+                ? (includedTracks.length === clip.tracks.length
+                    ? clip
+                    : new THREE.AnimationClip(`${clip.name}_inc`, clip.duration, includedTracks))
+                : null;
+
+            const excludedClip = excludedTracks.length > 0
+                ? new THREE.AnimationClip(`${clip.name}_exc`, clip.duration, excludedTracks)
+                : null;
+
+            return { included: includedClip, excluded: excludedClip, filtered: excludedTracks.length > 0 };
+        }
+
         const dracoLoader = new DRACOLoader();
         dracoLoader.setDecoderPath('https://www.gstatic.com/draco/versioned/decoders/1.5.6/');
 
@@ -454,13 +523,48 @@
                 if (gltf.animations.length > 0) {
                     mixer = new THREE.AnimationMixer(gltf.scene);
 
+                    reverseExcludeNames = collectReverseExcludeNames(gltf.scene);
+                    if (reverseExcludeNames.size > 0) {
+                        console.log('Reverse exclude targets:', Array.from(reverseExcludeNames));
+                    }
+                    clipGroups = [];
+                    reverseActionCount = 0;
+
                     gltf.animations.forEach((clip) => {
-                        const action = mixer.clipAction(clip);
-                        action.setLoop(THREE.LoopOnce);
-                        action.clampWhenFinished = true;
-                        action.play();
-                        action.paused = true;
-                        actions.push(action);
+                        const split = splitClipByExcluded(clip, reverseExcludeNames);
+                        const group = {
+                            forwardIncluded: null,
+                            forwardExcluded: null,
+                            reverseIncluded: null,
+                        };
+
+                        if (split.included) {
+                            const forwardAction = mixer.clipAction(split.included);
+                            forwardAction.setLoop(THREE.LoopOnce);
+                            forwardAction.clampWhenFinished = true;
+                            forwardAction.paused = true;
+                            group.forwardIncluded = forwardAction;
+
+                            if (CONFIG.reversePlayback.enabled) {
+                                const reverseClip = split.included.clone();
+                                const reverseAction = mixer.clipAction(reverseClip);
+                                reverseAction.setLoop(THREE.LoopOnce);
+                                reverseAction.clampWhenFinished = true;
+                                reverseAction.paused = true;
+                                group.reverseIncluded = reverseAction;
+                                reverseActionCount += 1;
+                            }
+                        }
+
+                        if (split.excluded) {
+                            const excludedAction = mixer.clipAction(split.excluded);
+                            excludedAction.setLoop(THREE.LoopOnce);
+                            excludedAction.clampWhenFinished = true;
+                            excludedAction.paused = true;
+                            group.forwardExcluded = excludedAction;
+                        }
+
+                        clipGroups.push(group);
                     });
 
                     animationDuration = Math.max(...gltf.animations.map(a => a.duration));
@@ -507,15 +611,36 @@
             }
 
             // Play animations forward (start to end)
-            actions.forEach((action) => {
-                action.reset();
-                action.enabled = true;
-                action.setLoop(THREE.LoopOnce);
-                action.clampWhenFinished = true;
-                action.time = 0;
-                action.timeScale = 1;
-                action.paused = false;
-                action.play();
+            clipGroups.forEach((group) => {
+                const allActions = [group.forwardIncluded, group.forwardExcluded, group.reverseIncluded];
+                allActions.forEach((action) => {
+                    if (!action) return;
+                    action.stop();
+                    action.reset();
+                    action.timeScale = 1;
+                    action.paused = true;
+                    action.enabled = false;
+                });
+
+                if (group.forwardIncluded) {
+                    group.forwardIncluded.enabled = true;
+                    group.forwardIncluded.setLoop(THREE.LoopOnce);
+                    group.forwardIncluded.clampWhenFinished = true;
+                    group.forwardIncluded.time = 0;
+                    group.forwardIncluded.timeScale = 1;
+                    group.forwardIncluded.paused = false;
+                    group.forwardIncluded.play();
+                }
+
+                if (group.forwardExcluded) {
+                    group.forwardExcluded.enabled = true;
+                    group.forwardExcluded.setLoop(THREE.LoopOnce);
+                    group.forwardExcluded.clampWhenFinished = true;
+                    group.forwardExcluded.time = 0;
+                    group.forwardExcluded.timeScale = 1;
+                    group.forwardExcluded.paused = false;
+                    group.forwardExcluded.play();
+                }
             });
 
             if (tracker && CONFIG.tracker.freezeOnStart) {
@@ -526,19 +651,44 @@
 
             if (CONFIG.reversePlayback.enabled && CONFIG.reversePlayback.delaySeconds > 0) {
                 reverseTimeoutId = setTimeout(() => {
-                    actions.forEach((action) => {
-                        action.enabled = true;
-                        action.clampWhenFinished = true;
-                        action.timeScale = -1;
-                        if (action.time <= 0) {
-                            action.time = action.getClip().duration;
-                        }
-                        action.paused = false;
-                        action.play();
-                    });
-                    reverseActive = true;
+                    triggerReversePlayback();
                 }, CONFIG.reversePlayback.delaySeconds * 1000);
             }
+        }
+
+        function triggerReversePlayback() {
+            if (!CONFIG.reversePlayback.enabled || reverseActionCount === 0) return;
+
+            let started = 0;
+            clipGroups.forEach((group) => {
+                const timeSource = group.forwardIncluded || group.forwardExcluded;
+                const currentTime = timeSource ? timeSource.time : 0;
+
+                if (group.forwardIncluded) {
+                    group.forwardIncluded.paused = true;
+                    group.forwardIncluded.enabled = false;
+                }
+
+                if (group.forwardExcluded) {
+                    group.forwardExcluded.paused = true;
+                    group.forwardExcluded.enabled = true;
+                }
+
+                if (group.reverseIncluded) {
+                    group.reverseIncluded.reset();
+                    group.reverseIncluded.enabled = true;
+                    group.reverseIncluded.setLoop(THREE.LoopOnce);
+                    group.reverseIncluded.clampWhenFinished = true;
+                    group.reverseIncluded.timeScale = -1;
+                    const duration = group.reverseIncluded.getClip().duration;
+                    group.reverseIncluded.time = Math.min(Math.max(currentTime, 0), duration);
+                    group.reverseIncluded.paused = false;
+                    group.reverseIncluded.play();
+                    started += 1;
+                }
+            });
+
+            reverseActive = started > 0;
         }
 
         // Click-to-start (temporary)
@@ -616,14 +766,21 @@
                 camera.lookAt(trackerWorld);
             }
 
-            if (reverseActive && actions.length > 0) {
-                const reverseDone = actions.every((action) => action.time <= 0.0001);
+            if (reverseActive) {
+                const reverseDone = clipGroups.every((group) => (
+                    !group.reverseIncluded || group.reverseIncluded.time <= 0.0001
+                ));
                 if (reverseDone) {
-                    actions.forEach((action) => {
-                        action.stop();
-                        action.reset();
-                        action.timeScale = 1;
-                        action.paused = true;
+                    clipGroups.forEach((group) => {
+                        const allActions = [group.forwardIncluded, group.forwardExcluded, group.reverseIncluded];
+                        allActions.forEach((action) => {
+                            if (!action) return;
+                            action.stop();
+                            action.reset();
+                            action.timeScale = 1;
+                            action.paused = true;
+                            action.enabled = false;
+                        });
                     });
                     if (mixer) mixer.setTime(0);
                     reverseActive = false;
