@@ -180,13 +180,10 @@
             },
             // Animation speed multiplier (1 = real-time)
             animationSpeed: 1.0,
-            // Reverse playback settings
-            reversePlayback: {
-                enabled: true,
-                delaySeconds: 5,
-                // Exclude specific objects from reverse playback
-                excludeNames: [],
-                excludeNameHints: ['tote'],
+            // Playback pause between forward (0-60) and reverse (60-120)
+            playback: {
+                pauseAtRatio: 0.5,
+                holdSeconds: 5,
             },
         };
 
@@ -195,8 +192,10 @@
         // ============================================
         let animationTriggered = false;
         let animationStarted = false;
-        let reverseTimeoutId = null;
-        let reverseActive = false;
+        let midPauseAt = 0;
+        let midPauseActive = false;
+        let midPauseDone = false;
+        let midPauseTimeoutId = null;
 
         // ============================================
         // MOUSE / CURSOR TRACKING FOR PARALLAX
@@ -277,9 +276,7 @@
         let mixer = null;
         let animationDuration = 0;
         let glbCamera = null;
-        let clipGroups = [];
-        let reverseExcludeNames = new Set();
-        let reverseActionCount = 0;
+        let actions = [];
         let glbRoot = null;
 
         // Camera tracker state
@@ -371,69 +368,6 @@
             }
         }
 
-        function collectReverseExcludeNames(root) {
-            const names = new Set();
-            if (!CONFIG.reversePlayback.enabled) return names;
-
-            const addSubtreeNames = (obj) => {
-                if (!obj) return;
-                obj.traverse((child) => {
-                    if (child.name) names.add(child.name);
-                });
-            };
-
-            const explicitNames = CONFIG.reversePlayback.excludeNames || [];
-            explicitNames.forEach((name) => {
-                if (!name) return;
-                const obj = root.getObjectByName(name, true);
-                if (obj) addSubtreeNames(obj);
-                else console.warn('Reverse exclude not found:', name);
-            });
-
-            const hints = (CONFIG.reversePlayback.excludeNameHints || [])
-                .map((h) => h.toLowerCase())
-                .filter(Boolean);
-            if (hints.length > 0) {
-                root.traverse((child) => {
-                    const n = (child.name || '').toLowerCase();
-                    if (!n) return;
-                    for (const hint of hints) {
-                        if (n.includes(hint)) {
-                            addSubtreeNames(child);
-                            break;
-                        }
-                    }
-                });
-            }
-
-            return names;
-        }
-
-        function splitClipByExcluded(clip, excludedNames) {
-            if (!excludedNames || excludedNames.size === 0) {
-                return { included: clip, excluded: null, filtered: false };
-            }
-
-            const includedTracks = [];
-            const excludedTracks = [];
-            clip.tracks.forEach((track) => {
-                const targetName = track.name.split('.')[0];
-                if (excludedNames.has(targetName)) excludedTracks.push(track);
-                else includedTracks.push(track);
-            });
-
-            const includedClip = includedTracks.length > 0
-                ? (includedTracks.length === clip.tracks.length
-                    ? clip
-                    : new THREE.AnimationClip(`${clip.name}_inc`, clip.duration, includedTracks))
-                : null;
-
-            const excludedClip = excludedTracks.length > 0
-                ? new THREE.AnimationClip(`${clip.name}_exc`, clip.duration, excludedTracks)
-                : null;
-
-            return { included: includedClip, excluded: excludedClip, filtered: excludedTracks.length > 0 };
-        }
 
         const dracoLoader = new DRACOLoader();
         dracoLoader.setDecoderPath('https://www.gstatic.com/draco/versioned/decoders/1.5.6/');
@@ -522,49 +456,15 @@
                 // ------- Setup animations (PAUSED) -------
                 if (gltf.animations.length > 0) {
                     mixer = new THREE.AnimationMixer(gltf.scene);
-
-                    reverseExcludeNames = collectReverseExcludeNames(gltf.scene);
-                    if (reverseExcludeNames.size > 0) {
-                        console.log('Reverse exclude targets:', Array.from(reverseExcludeNames));
-                    }
-                    clipGroups = [];
-                    reverseActionCount = 0;
+                    actions = [];
 
                     gltf.animations.forEach((clip) => {
-                        const split = splitClipByExcluded(clip, reverseExcludeNames);
-                        const group = {
-                            forwardIncluded: null,
-                            forwardExcluded: null,
-                            reverseIncluded: null,
-                        };
-
-                        if (split.included) {
-                            const forwardAction = mixer.clipAction(split.included);
-                            forwardAction.setLoop(THREE.LoopOnce);
-                            forwardAction.clampWhenFinished = true;
-                            forwardAction.paused = true;
-                            group.forwardIncluded = forwardAction;
-
-                            if (CONFIG.reversePlayback.enabled) {
-                                const reverseClip = split.included.clone();
-                                const reverseAction = mixer.clipAction(reverseClip);
-                                reverseAction.setLoop(THREE.LoopOnce);
-                                reverseAction.clampWhenFinished = true;
-                                reverseAction.paused = true;
-                                group.reverseIncluded = reverseAction;
-                                reverseActionCount += 1;
-                            }
-                        }
-
-                        if (split.excluded) {
-                            const excludedAction = mixer.clipAction(split.excluded);
-                            excludedAction.setLoop(THREE.LoopOnce);
-                            excludedAction.clampWhenFinished = true;
-                            excludedAction.paused = true;
-                            group.forwardExcluded = excludedAction;
-                        }
-
-                        clipGroups.push(group);
+                        const action = mixer.clipAction(clip);
+                        action.setLoop(THREE.LoopOnce);
+                        action.clampWhenFinished = true;
+                        action.play();
+                        action.paused = true;
+                        actions.push(action);
                     });
 
                     animationDuration = Math.max(...gltf.animations.map(a => a.duration));
@@ -599,48 +499,31 @@
         function startAnimation() {
             if (animationStarted) return;
             animationTriggered = true;
-            reverseActive = false;
             console.log('🎬 Animation triggered – playing');
 
             // Hide click prompt
             clickPrompt.classList.add('hidden');
 
-            if (reverseTimeoutId) {
-                clearTimeout(reverseTimeoutId);
-                reverseTimeoutId = null;
+            if (midPauseTimeoutId) {
+                clearTimeout(midPauseTimeoutId);
+                midPauseTimeoutId = null;
             }
 
+            midPauseActive = false;
+            midPauseDone = false;
+            midPauseAt = animationDuration * (CONFIG.playback.pauseAtRatio || 0);
+
             // Play animations forward (start to end)
-            clipGroups.forEach((group) => {
-                const allActions = [group.forwardIncluded, group.forwardExcluded, group.reverseIncluded];
-                allActions.forEach((action) => {
-                    if (!action) return;
-                    action.stop();
-                    action.reset();
-                    action.timeScale = 1;
-                    action.paused = true;
-                    action.enabled = false;
-                });
-
-                if (group.forwardIncluded) {
-                    group.forwardIncluded.enabled = true;
-                    group.forwardIncluded.setLoop(THREE.LoopOnce);
-                    group.forwardIncluded.clampWhenFinished = true;
-                    group.forwardIncluded.time = 0;
-                    group.forwardIncluded.timeScale = 1;
-                    group.forwardIncluded.paused = false;
-                    group.forwardIncluded.play();
-                }
-
-                if (group.forwardExcluded) {
-                    group.forwardExcluded.enabled = true;
-                    group.forwardExcluded.setLoop(THREE.LoopOnce);
-                    group.forwardExcluded.clampWhenFinished = true;
-                    group.forwardExcluded.time = 0;
-                    group.forwardExcluded.timeScale = 1;
-                    group.forwardExcluded.paused = false;
-                    group.forwardExcluded.play();
-                }
+            actions.forEach((action) => {
+                action.stop();
+                action.reset();
+                action.enabled = true;
+                action.setLoop(THREE.LoopOnce);
+                action.clampWhenFinished = true;
+                action.time = 0;
+                action.timeScale = 1;
+                action.paused = false;
+                action.play();
             });
 
             if (tracker && CONFIG.tracker.freezeOnStart) {
@@ -648,47 +531,6 @@
             }
 
             animationStarted = true;
-
-            if (CONFIG.reversePlayback.enabled && CONFIG.reversePlayback.delaySeconds > 0) {
-                reverseTimeoutId = setTimeout(() => {
-                    triggerReversePlayback();
-                }, CONFIG.reversePlayback.delaySeconds * 1000);
-            }
-        }
-
-        function triggerReversePlayback() {
-            if (!CONFIG.reversePlayback.enabled || reverseActionCount === 0) return;
-
-            let started = 0;
-            clipGroups.forEach((group) => {
-                const timeSource = group.forwardIncluded || group.forwardExcluded;
-                const currentTime = timeSource ? timeSource.time : 0;
-
-                if (group.forwardIncluded) {
-                    group.forwardIncluded.paused = true;
-                    group.forwardIncluded.enabled = false;
-                }
-
-                if (group.forwardExcluded) {
-                    group.forwardExcluded.paused = true;
-                    group.forwardExcluded.enabled = true;
-                }
-
-                if (group.reverseIncluded) {
-                    group.reverseIncluded.reset();
-                    group.reverseIncluded.enabled = true;
-                    group.reverseIncluded.setLoop(THREE.LoopOnce);
-                    group.reverseIncluded.clampWhenFinished = true;
-                    group.reverseIncluded.timeScale = -1;
-                    const duration = group.reverseIncluded.getClip().duration;
-                    group.reverseIncluded.time = Math.min(Math.max(currentTime, 0), duration);
-                    group.reverseIncluded.paused = false;
-                    group.reverseIncluded.play();
-                    started += 1;
-                }
-            });
-
-            reverseActive = started > 0;
         }
 
         // Click-to-start (temporary)
@@ -766,26 +608,37 @@
                 camera.lookAt(trackerWorld);
             }
 
-            if (reverseActive) {
-                const reverseDone = clipGroups.every((group) => (
-                    !group.reverseIncluded || group.reverseIncluded.time <= 0.0001
+            if (animationStarted && !midPauseDone && !midPauseActive && midPauseAt > 0) {
+                const reached = actions.some((action) => action.time >= midPauseAt - 0.0001);
+                if (reached) {
+                    actions.forEach((action) => { action.paused = true; });
+                    midPauseActive = true;
+                    midPauseTimeoutId = setTimeout(() => {
+                        actions.forEach((action) => { action.paused = false; });
+                        midPauseActive = false;
+                        midPauseDone = true;
+                        midPauseTimeoutId = null;
+                    }, CONFIG.playback.holdSeconds * 1000);
+                }
+            }
+
+            if (animationStarted && actions.length > 0) {
+                const finished = actions.every((action) => (
+                    action.time >= action.getClip().duration - 0.0001
                 ));
-                if (reverseDone) {
-                    clipGroups.forEach((group) => {
-                        const allActions = [group.forwardIncluded, group.forwardExcluded, group.reverseIncluded];
-                        allActions.forEach((action) => {
-                            if (!action) return;
-                            action.stop();
-                            action.reset();
-                            action.timeScale = 1;
-                            action.paused = true;
-                            action.enabled = false;
-                        });
+                if (finished) {
+                    actions.forEach((action) => {
+                        action.stop();
+                        action.reset();
+                        action.timeScale = 1;
+                        action.paused = true;
+                        action.enabled = false;
                     });
                     if (mixer) mixer.setTime(0);
-                    reverseActive = false;
                     animationStarted = false;
                     animationTriggered = false;
+                    midPauseActive = false;
+                    midPauseDone = false;
                 }
             }
 
