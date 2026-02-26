@@ -1,0 +1,492 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AGC 3D Experience</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        html,
+        body {
+            overflow: hidden;
+        }
+
+        body {
+            height: 100vh;
+            background: #000;
+            cursor: pointer;
+        }
+
+        #canvas-container {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100vh;
+            z-index: -1;
+        }
+
+        canvas {
+            display: block;
+        }
+
+        /* ── Loading overlay ── */
+        .loading-overlay {
+            position: fixed;
+            inset: 0;
+            background: #000;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            z-index: 200;
+            transition: opacity 0.6s ease;
+        }
+
+        .loading-overlay.hidden {
+            opacity: 0;
+            pointer-events: none;
+        }
+
+        .loading-text {
+            color: #fff;
+            font-family: 'Arial', sans-serif;
+            font-size: 16px;
+            letter-spacing: 2px;
+            text-transform: uppercase;
+        }
+
+        /* ── Click prompt ── */
+        .click-prompt {
+            position: fixed;
+            bottom: 40px;
+            left: 50%;
+            transform: translateX(-50%);
+            color: rgba(255, 255, 255, 0.7);
+            font-family: 'Arial', sans-serif;
+            font-size: 14px;
+            letter-spacing: 1px;
+            z-index: 100;
+            pointer-events: none;
+            animation: pulse 2s ease-in-out infinite;
+            transition: opacity 0.5s ease;
+        }
+
+        .click-prompt.hidden {
+            opacity: 0;
+        }
+
+        @keyframes pulse {
+
+            0%,
+            100% {
+                opacity: 0.5;
+            }
+
+            50% {
+                opacity: 1;
+            }
+        }
+
+        /* ── Debug overlay ── */
+        .debug-info {
+            position: fixed;
+            top: 10px;
+            left: 10px;
+            color: #00ff00;
+            font-family: monospace;
+            font-size: 12px;
+            background: rgba(0, 0, 0, 0.7);
+            padding: 10px;
+            border-radius: 5px;
+            z-index: 100;
+            display: none;
+        }
+    </style>
+</head>
+
+<body>
+    <div id="canvas-container"></div>
+
+    <!-- Loading overlay -->
+    <div class="loading-overlay" id="loading-overlay">
+        <span class="loading-text" id="loading-text">Loading 0%</span>
+    </div>
+
+    <!-- Click prompt (temporary – will be replaced by Rive trigger later) -->
+    <div class="click-prompt" id="click-prompt">Click anywhere to start</div>
+
+    <!-- Debug info -->
+    <div class="debug-info" id="debug-info">Loading...</div>
+
+    <script type="importmap">
+    {
+        "imports": {
+            "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+            "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+        }
+    }
+    </script>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+        import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
+        import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+
+        // ============================================
+        // CONFIGURATION
+        // ============================================
+        const CONFIG = {
+            glbPath: './AGC_Draft1-v1.glb',
+            showDebug: true,
+            // Leave empty to auto-detect the first camera in the GLB
+            targetCamera: '',
+            // Parallax settings – identical feel to referenceCode.html
+            parallax: {
+                enabled: true,
+                horizontalIntensity: 0.6,
+                verticalIntensity: 0.15,
+                rotationIntensity: 0.04,
+                smoothness: 0.06,
+            },
+            // Mobile specific settings
+            mobile: {
+                breakpoint: 768,
+                cameraOffsetX: 0.35,
+                disableParallax: true,
+                parallaxBreakpoint: 768,
+            },
+            // Animation speed multiplier (1 = real-time)
+            animationSpeed: 1.0,
+        };
+
+        // ============================================
+        // STATE
+        // ============================================
+        let animationTriggered = false;
+        let animationStarted = false;
+
+        // ============================================
+        // MOUSE / CURSOR TRACKING FOR PARALLAX
+        // ============================================
+        const mouse = {
+            x: 0,
+            y: 0,
+            targetX: 0,
+            targetY: 0,
+        };
+
+        window.addEventListener('mousemove', (event) => {
+            mouse.targetX = (event.clientX / window.innerWidth) * 2 - 1;
+            mouse.targetY = -(event.clientY / window.innerHeight) * 2 + 1;
+        }, { passive: true });
+
+        window.addEventListener('touchmove', (event) => {
+            if (event.touches.length > 0) {
+                const touch = event.touches[0];
+                mouse.targetX = (touch.clientX / window.innerWidth) * 2 - 1;
+                mouse.targetY = -(touch.clientY / window.innerHeight) * 2 + 1;
+            }
+        }, { passive: true });
+
+        window.addEventListener('mouseleave', () => {
+            mouse.targetX = 0;
+            mouse.targetY = 0;
+        });
+
+        // ============================================
+        // SCENE SETUP
+        // ============================================
+        const container = document.getElementById('canvas-container');
+        const loadingOverlay = document.getElementById('loading-overlay');
+        const loadingText = document.getElementById('loading-text');
+        const clickPrompt = document.getElementById('click-prompt');
+        const debugInfo = document.getElementById('debug-info');
+
+        if (CONFIG.showDebug) debugInfo.style.display = 'block';
+
+        const scene = new THREE.Scene();
+        scene.background = new THREE.Color('#0039FF');
+
+        // Renderer – same optimised settings as reference
+        const renderer = new THREE.WebGLRenderer({
+            antialias: true,
+            powerPreference: 'high-performance',
+            logarithmicDepthBuffer: true,
+        });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
+        renderer.shadowMap.enabled = false;
+        renderer.outputColorSpace = THREE.SRGBColorSpace;
+        renderer.toneMapping = THREE.ACESFilmicToneMapping;
+        renderer.toneMappingExposure = 0.75;
+        container.appendChild(renderer.domElement);
+
+        // ============================================
+        // OPTIMIZED LIGHTING - Fewer lights, better performance
+        // ============================================
+
+        // ============================================
+        // CAMERA (fallback until GLB camera is loaded)
+        // ============================================
+        let camera = new THREE.PerspectiveCamera(
+            75,
+            window.innerWidth / window.innerHeight,
+            0.1,
+            1000,
+        );
+        // Place fallback camera somewhere reasonable
+        camera.position.set(0, 1, 5);
+        camera.lookAt(0, 0, 0);
+
+        // ============================================
+        // GLB LOADER & ANIMATION
+        // ============================================
+        let mixer = null;
+        let animationDuration = 0;
+        let glbCamera = null;
+        let actions = [];
+
+        const dracoLoader = new DRACOLoader();
+        dracoLoader.setDecoderPath('https://www.gstatic.com/draco/versioned/decoders/1.5.6/');
+
+        const loader = new GLTFLoader();
+        loader.setDRACOLoader(dracoLoader);
+
+        loader.load(
+            CONFIG.glbPath,
+            (gltf) => {
+                console.log('=== GLB LOADED ===');
+                console.log('Animations:', gltf.animations.map(a => `${a.name} (${a.duration.toFixed(2)}s)`));
+
+                // ── Debug: log all scene objects ──
+                const sceneInfo = { cameras: [], lights: [], meshes: 0 };
+                gltf.scene.traverse((child) => {
+                    if (child.isCamera) sceneInfo.cameras.push(child.name || 'unnamed');
+                    if (child.isLight) sceneInfo.lights.push(`${child.type}: ${child.name || 'unnamed'}`);
+                    if (child.isMesh) sceneInfo.meshes++;
+                });
+                console.log('Scene contents:', sceneInfo);
+                console.log('GLB cameras array:', gltf.cameras.map(c => c.name));
+
+                scene.add(gltf.scene);
+
+                // ------- Find camera -------
+                gltf.scene.traverse((child) => {
+                    if (CONFIG.targetCamera &&
+                        (child.name === CONFIG.targetCamera || child.name.includes(CONFIG.targetCamera))) {
+                        if (child.isCamera) {
+                            glbCamera = child;
+                            console.log('Found camera:', child.name);
+                        } else {
+                            child.traverse((sub) => {
+                                if (sub.isCamera) {
+                                    glbCamera = sub;
+                                    console.log('Found camera in:', child.name);
+                                }
+                            });
+                        }
+                    }
+
+                    // Fallback – first camera found
+                    if (child.isCamera && !glbCamera) {
+                        glbCamera = child;
+                    }
+
+                    // Optimise meshes
+                    if (child.isMesh) {
+                        if (child.material) child.material.side = THREE.DoubleSide;
+                        child.frustumCulled = false;
+                    }
+                });
+
+                // Also check gltf.cameras array
+                if (!glbCamera && gltf.cameras.length > 0) {
+                    glbCamera = CONFIG.targetCamera
+                        ? gltf.cameras.find(c => c.name.includes(CONFIG.targetCamera)) || gltf.cameras[0]
+                        : gltf.cameras[0];
+                }
+
+                // Apply camera
+                if (glbCamera) {
+                    glbCamera.aspect = window.innerWidth / window.innerHeight;
+                    glbCamera.near = 0.01;
+                    glbCamera.far = 1000;
+                    glbCamera.updateProjectionMatrix();
+                    camera = glbCamera;
+                    console.log('Using GLB camera:', camera.name,
+                        'pos:', camera.position.toArray().map(v => v.toFixed(2)));
+                } else {
+                    console.warn('No camera in GLB – using fallback camera at (0, 1, 5)');
+                }
+
+                // ------- Setup animations (PAUSED) -------
+                if (gltf.animations.length > 0) {
+                    mixer = new THREE.AnimationMixer(gltf.scene);
+
+                    gltf.animations.forEach((clip) => {
+                        const action = mixer.clipAction(clip);
+                        action.setLoop(THREE.LoopOnce);
+                        action.clampWhenFinished = true;
+                        action.play();
+                        action.paused = true;
+                        actions.push(action);
+                    });
+
+                    animationDuration = Math.max(...gltf.animations.map(a => a.duration));
+                    console.log('Animation duration:', animationDuration.toFixed(2) + 's (paused, waiting for click)');
+                }
+
+                // Hide loading overlay
+                loadingOverlay.classList.add('hidden');
+                setTimeout(() => loadingOverlay.remove(), 700);
+            },
+            (progress) => {
+                if (progress.total > 0) {
+                    const percent = (progress.loaded / progress.total * 100).toFixed(0);
+                    loadingText.textContent = `Loading ${percent}%`;
+                    debugInfo.textContent = `Loading: ${percent}%`;
+                }
+            },
+            (error) => {
+                console.error('Error loading GLB:', error);
+                loadingText.textContent = 'Error loading model';
+                debugInfo.textContent = `Error: ${error.message}`;
+            },
+        );
+
+        // ============================================
+        // CLICK TRIGGER (temporary – will become Rive trigger later)
+        // ============================================
+        // For now: click anywhere on the page to start the animation.
+        // Later this will be replaced with:
+        //   window.addEventListener('riveStartAnimation', startAnimation);
+        // ============================================
+        function startAnimation() {
+            if (animationTriggered) return;
+            animationTriggered = true;
+            console.log('🎬 Animation triggered – playing');
+
+            // Hide click prompt
+            clickPrompt.classList.add('hidden');
+
+            // Unpause all actions
+            actions.forEach((action) => {
+                action.paused = false;
+            });
+            animationStarted = true;
+        }
+
+        // Click-to-start (temporary)
+        window.addEventListener('click', startAnimation);
+
+        // Also keep the Rive listener wired up for when you switch
+        window.addEventListener('riveStartAnimation', startAnimation);
+
+        // ============================================
+        // LERP
+        // ============================================
+        function lerp(start, end, factor) {
+            return start + (end - start) * factor;
+        }
+
+        // ============================================
+        // ANIMATION LOOP
+        // ============================================
+        const clock = new THREE.Clock();
+        let lastTime = 0;
+
+        function animate(currentTime) {
+            requestAnimationFrame(animate);
+
+            // Throttle to ~60 fps
+            const frameDelta = currentTime - lastTime;
+            if (frameDelta < 16) return;
+            lastTime = currentTime;
+
+            const delta = clock.getDelta();
+
+            // Advance animation only after trigger
+            if (mixer && animationStarted) {
+                mixer.update(delta * CONFIG.animationSpeed);
+
+                if (glbCamera) {
+                    glbCamera.near = 0.001;
+                    glbCamera.far = 1000;
+                    glbCamera.updateProjectionMatrix();
+                }
+            }
+
+            // ============================================
+            // PARALLAX – cursor-based camera offset
+            // ============================================
+            const basePosition = camera.position.clone();
+            const baseRotation = camera.rotation.clone();
+
+            const shouldDisableParallax =
+                CONFIG.mobile.disableParallax &&
+                window.innerWidth < CONFIG.mobile.parallaxBreakpoint;
+
+            const parallaxEnabled = CONFIG.parallax.enabled && !shouldDisableParallax;
+
+            if (parallaxEnabled && (glbCamera || camera)) {
+                mouse.x = lerp(mouse.x, mouse.targetX, CONFIG.parallax.smoothness);
+                mouse.y = lerp(mouse.y, mouse.targetY, CONFIG.parallax.smoothness);
+
+                camera.position.x += mouse.x * CONFIG.parallax.horizontalIntensity;
+                camera.position.y += mouse.y * CONFIG.parallax.verticalIntensity;
+                camera.position.y = Math.min(camera.position.y, 0.6);
+                camera.rotation.y -= mouse.x * CONFIG.parallax.rotationIntensity;
+            }
+
+            // Mobile offset
+            if (window.innerWidth < CONFIG.mobile.breakpoint) {
+                camera.position.x += CONFIG.mobile.cameraOffsetX;
+            }
+
+            // Debug info
+            if (CONFIG.showDebug && Math.round(currentTime) % 100 < 20) {
+                const camPos = camera.position;
+                const state = animationTriggered
+                    ? (animationStarted ? '▶ Playing' : 'Triggered')
+                    : '⏸ Waiting for click';
+
+                debugInfo.innerHTML = `
+                    <strong>State:</strong> ${state}<br>
+                    <strong>Cam:</strong> ${camera.name || 'fallback'}<br>
+                    <strong>Pos:</strong> ${camPos.x.toFixed(2)}, ${camPos.y.toFixed(2)}, ${camPos.z.toFixed(2)}<br>
+                    <strong>Mouse:</strong> ${mouse.x.toFixed(2)}, ${mouse.y.toFixed(2)}<br>
+                    <strong>Duration:</strong> ${animationDuration.toFixed(2)}s
+                `;
+            }
+
+            renderer.render(scene, camera);
+
+            camera.position.copy(basePosition);
+            camera.rotation.copy(baseRotation);
+        }
+
+        animate(0);
+
+        // ============================================
+        // WINDOW RESIZE
+        // ============================================
+        let resizeTimeout;
+        window.addEventListener('resize', () => {
+            clearTimeout(resizeTimeout);
+            resizeTimeout = setTimeout(() => {
+                camera.aspect = window.innerWidth / window.innerHeight;
+                camera.updateProjectionMatrix();
+                renderer.setSize(window.innerWidth, window.innerHeight);
+            }, 100);
+        });
+    </script>
+</body>
+
+</html>
