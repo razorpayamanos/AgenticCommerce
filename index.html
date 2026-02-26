@@ -180,6 +180,11 @@
             },
             // Animation speed multiplier (1 = real-time)
             animationSpeed: 1.0,
+            // Reverse playback settings
+            reversePlayback: {
+                enabled: true,
+                delaySeconds: 5,
+            },
         };
 
         // ============================================
@@ -187,6 +192,8 @@
         // ============================================
         let animationTriggered = false;
         let animationStarted = false;
+        let reverseTimeoutId = null;
+        let reverseActive = false;
 
         // ============================================
         // MOUSE / CURSOR TRACKING FOR PARALLAX
@@ -486,21 +493,52 @@
         //   window.addEventListener('riveStartAnimation', startAnimation);
         // ============================================
         function startAnimation() {
-            if (animationTriggered) return;
+            if (animationStarted) return;
             animationTriggered = true;
+            reverseActive = false;
             console.log('🎬 Animation triggered – playing');
 
             // Hide click prompt
             clickPrompt.classList.add('hidden');
 
-            // Unpause all actions
+            if (reverseTimeoutId) {
+                clearTimeout(reverseTimeoutId);
+                reverseTimeoutId = null;
+            }
+
+            // Play animations forward (start to end)
             actions.forEach((action) => {
+                action.reset();
+                action.enabled = true;
+                action.setLoop(THREE.LoopOnce);
+                action.clampWhenFinished = true;
+                action.time = 0;
+                action.timeScale = 1;
                 action.paused = false;
+                action.play();
             });
+
             if (tracker && CONFIG.tracker.freezeOnStart) {
                 updateTracker();
             }
+
             animationStarted = true;
+
+            if (CONFIG.reversePlayback.enabled && CONFIG.reversePlayback.delaySeconds > 0) {
+                reverseTimeoutId = setTimeout(() => {
+                    actions.forEach((action) => {
+                        action.enabled = true;
+                        action.clampWhenFinished = true;
+                        action.timeScale = -1;
+                        if (action.time <= 0) {
+                            action.time = action.getClip().duration;
+                        }
+                        action.paused = false;
+                        action.play();
+                    });
+                    reverseActive = true;
+                }, CONFIG.reversePlayback.delaySeconds * 1000);
+            }
         }
 
         // Click-to-start (temporary)
@@ -576,6 +614,22 @@
             if (tracker) {
                 tracker.getWorldPosition(trackerWorld);
                 camera.lookAt(trackerWorld);
+            }
+
+            if (reverseActive && actions.length > 0) {
+                const reverseDone = actions.every((action) => action.time <= 0.0001);
+                if (reverseDone) {
+                    actions.forEach((action) => {
+                        action.stop();
+                        action.reset();
+                        action.timeScale = 1;
+                        action.paused = true;
+                    });
+                    if (mixer) mixer.setTime(0);
+                    reverseActive = false;
+                    animationStarted = false;
+                    animationTriggered = false;
+                }
             }
 
             // Debug info
